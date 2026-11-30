@@ -372,6 +372,16 @@ impl Session {
         }
     }
 
+    /// Sets the maximum total time allowed to receive a request header.
+    ///
+    /// See [`SessionV1::set_header_read_timeout`] for details. This is a noop for h2,
+    /// subrequest and custom sessions.
+    pub fn set_header_read_timeout(&mut self, timeout: Option<Duration>, from_first_byte: bool) {
+        if let Self::H1(s) = self {
+            s.set_header_read_timeout(timeout, from_first_byte);
+        }
+    }
+
     /// Sets the downstream read timeout. This will trigger if we're unable
     /// to read from the stream after `timeout`.
     ///

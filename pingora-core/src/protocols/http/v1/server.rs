@@ -73,6 +73,14 @@ impl ProxyTaskState {
     }
 }
 
+/// Deadline for reading a request header that starts now, or `None` if `timeout` is too far in
+/// the future to be represented (treated as no limit).
+fn header_read_deadline(timeout: Duration) -> Option<(tokio::time::Instant, Duration)> {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .map(|deadline| (deadline, timeout))
+}
+
 /// The HTTP 1.x server session
 pub struct HttpSession {
     underlying_stream: Stream,
@@ -103,6 +111,11 @@ pub struct HttpSession {
     keepalive_timeout: KeepaliveStatus,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    /// Upper bound on the total time spent receiving one request header, across all reads.
+    header_read_timeout: Option<Duration>,
+    /// Whether the [`Self::header_read_timeout`] window opens when the first byte of the
+    /// request arrives (instead of when [`Self::read_request`] starts).
+    header_read_timeout_from_first_byte: bool,
     /// How long to wait to make downstream session reusable, if body needs to be drained.
     total_drain_timeout: Option<Duration>,
     /// A copy of the response that is already written to the client
@@ -188,6 +201,8 @@ impl HttpSession {
             request_header: None,
             read_timeout: Some(Duration::from_secs(60)),
             write_timeout: None,
+            header_read_timeout: None,
+            header_read_timeout_from_first_byte: false,
             total_drain_timeout: None,
             body_bytes_sent: 0,
             body_bytes_read: 0,
@@ -304,6 +319,14 @@ impl HttpSession {
         let mut already_read = buf.len();
         let mut skip_next_read = already_read != 0;
         let mut detached_suffix = None;
+        // The header read window opens now, unless the session is configured to wait for the
+        // first byte (e.g. between keep-alive requests) and none has been received yet.
+        let mut header_deadline = match self.header_read_timeout {
+            Some(t) if already_read != 0 || !self.header_read_timeout_from_first_byte => {
+                header_read_deadline(t)
+            }
+            _ => None,
+        };
         loop {
             if already_read > MAX_HEADER_SIZE {
                 /* NOTE: this check only blocks second read. The first large read is allowed
@@ -323,10 +346,34 @@ impl HttpSession {
             // this request and is waiting for our response).
             if skip_next_read {
                 skip_next_read = false;
-            } else if let Some(n) = self.read_request_buf(&mut buf, already_read).await? {
-                already_read += n;
             } else {
-                return Ok(None);
+                let read = match header_deadline {
+                    Some((deadline, t)) => {
+                        match tokio::time::timeout_at(
+                            deadline,
+                            self.read_request_buf(&mut buf, already_read),
+                        )
+                        .await
+                        {
+                            Ok(res) => res?,
+                            Err(_) => {
+                                debug!("request header read timeout {t:?} reached");
+                                return Error::e_explain(
+                                    ReadTimedout,
+                                    format!("request header not received within {t:?}"),
+                                );
+                            }
+                        }
+                    }
+                    None => self.read_request_buf(&mut buf, already_read).await?,
+                };
+                let Some(n) = read else {
+                    return Ok(None);
+                };
+                already_read += n;
+                if header_deadline.is_none() {
+                    header_deadline = self.header_read_timeout.and_then(header_read_deadline);
+                }
             }
 
             // Use loop as GOTO to retry escaped request buffer, not a real loop
@@ -1345,6 +1392,26 @@ impl HttpSession {
     /// to read from the stream after `timeout`.
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
         self.read_timeout = timeout;
+    }
+
+    /// Set the maximum total time allowed to receive a request header.
+    ///
+    /// Unlike the read timeout, which bounds each individual read, this bounds the whole
+    /// header across all reads. When it expires, [`Self::read_request`] fails with
+    /// `ReadTimedout`. `None` (the default) disables the limit.
+    ///
+    /// When `from_first_byte` is `true`, the window opens once the first byte of the request
+    /// has been received, so the idle wait before a request (e.g. between keep-alive requests,
+    /// which is governed by the keepalive timeout) is not counted. Otherwise the window opens
+    /// when [`Self::read_request`] is called.
+    pub fn set_header_read_timeout(&mut self, timeout: Option<Duration>, from_first_byte: bool) {
+        self.header_read_timeout = timeout;
+        self.header_read_timeout_from_first_byte = from_first_byte;
+    }
+
+    /// Get the maximum total time allowed to receive a request header, if set.
+    pub fn get_header_read_timeout(&self) -> Option<Duration> {
+        self.header_read_timeout
     }
 
     /// Gets the downstream read timeout.
@@ -4604,5 +4671,129 @@ mod test_pipelining {
         }
 
         assert!(prefix.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_header_read_timeout {
+    use super::*;
+    use std::time::Instant;
+    use tokio::io::{duplex, AsyncWriteExt, DuplexStream};
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: pingora.example\r\nX-Pad: aaaaaaaaaa\r\n\r\n";
+
+    // Writes `REQUEST` one byte at a time, pausing `interval` between bytes, after an
+    // initial `idle` wait. Keeps the write side open afterwards.
+    fn drip_client(
+        mut client: DuplexStream,
+        idle: Duration,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<DuplexStream> {
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            for b in REQUEST {
+                if client.write_all(&[*b]).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(interval).await;
+            }
+            client
+        })
+    }
+
+    fn session() -> (HttpSession, DuplexStream) {
+        let (client, server) = duplex(4096);
+        (HttpSession::new(Box::new(server)), client)
+    }
+
+    #[tokio::test]
+    async fn drip_fed_header_is_cut_off_at_deadline() {
+        let (mut session, client) = session();
+        // each read completes well within the per-read timeout
+        session.set_read_timeout(Some(Duration::from_millis(500)));
+        session.set_header_read_timeout(Some(Duration::from_millis(400)), false);
+        let _client = drip_client(client, Duration::ZERO, Duration::from_millis(50));
+
+        let start = Instant::now();
+        let err = session.read_request().await.unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.etype(), &ReadTimedout);
+        assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2000), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn drip_fed_header_is_cut_off_with_infinite_keepalive() {
+        let (mut session, client) = session();
+        // infinite keepalive: no per-read timeout at all
+        session.set_keepalive(Some(0));
+        session.set_header_read_timeout(Some(Duration::from_millis(300)), true);
+        // the idle wait before the first byte is not counted
+        let _client = drip_client(
+            client,
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+        );
+
+        let start = Instant::now();
+        let err = session.read_request().await.unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(err.etype(), &ReadTimedout);
+        assert!(elapsed >= Duration::from_millis(800), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(3000), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn deadline_counts_from_start_when_not_waiting_for_first_byte() {
+        let (mut session, client) = session();
+        session.set_read_timeout(Some(Duration::from_secs(5)));
+        session.set_header_read_timeout(Some(Duration::from_millis(300)), false);
+        let _client = drip_client(client, Duration::from_secs(2), Duration::from_millis(10));
+
+        let start = Instant::now();
+        let err = session.read_request().await.unwrap_err();
+        assert_eq!(err.etype(), &ReadTimedout);
+        assert!(start.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn header_within_deadline_is_read() {
+        let (mut session, client) = session();
+        session.set_header_read_timeout(Some(Duration::from_secs(5)), false);
+        let _client = drip_client(client, Duration::ZERO, Duration::from_millis(5));
+
+        let n = session.read_request().await.unwrap().unwrap();
+        assert_eq!(n, REQUEST.len());
+        assert_eq!(session.req_header().uri.path(), "/");
+        assert_eq!(
+            session.get_header_read_timeout(),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn no_limit_by_default() {
+        let (mut session, client) = session();
+        assert_eq!(session.get_header_read_timeout(), None);
+        session.set_read_timeout(Some(Duration::from_millis(500)));
+        // total drip time exceeds the deadlines used above, each read stays within 500ms
+        let _client = drip_client(client, Duration::ZERO, Duration::from_millis(15));
+
+        let n = session.read_request().await.unwrap().unwrap();
+        assert_eq!(n, REQUEST.len());
+    }
+
+    #[tokio::test]
+    async fn pipelined_prefix_starts_the_deadline() {
+        let (mut session, client) = session();
+        session.set_keepalive(Some(0));
+        session.set_header_read_timeout(Some(Duration::from_millis(300)), true);
+        session.set_pipelined_prefix(BytesMut::from(&b"GET / HT"[..]));
+        // nothing more ever arrives
+        let start = Instant::now();
+        let err = session.read_request().await.unwrap_err();
+        assert_eq!(err.etype(), &ReadTimedout);
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drop(client);
     }
 }

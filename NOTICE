@@ -40,6 +40,17 @@ modifications relative to upstream Pingora 0.9.1:
       custom-session trait gets a default that falls back to the standard
       buffer. (zentinel-pingora-core 0.9.1)
 
+  pingora-core/src/apps/mod.rs
+  pingora-core/src/protocols/http/server.rs
+  pingora-core/src/protocols/http/v1/server.rs
+      Adds `HttpServerOptions::h1_header_read_timeout`, an upper bound on the
+      total time spent receiving an HTTP/1.x request header (the per-read
+      timeout bounds each read only), with `Session::set_header_read_timeout`
+      on the session; and `HttpServerOptions::h2_handshake_timeout`, which
+      bounds the HTTP/2 handshake. On h2c listeners either one also bounds the
+      wait for the connection-preface bytes. Both default to `None`, which
+      keeps upstream behaviour. (zentinel-pingora-core 0.9.4)
+
   pingora-proxy/src/lib.rs
       Adds a test for the per-request retry buffer limit; no functional
       change.
