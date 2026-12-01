@@ -7170,7 +7170,7 @@ dependencies = [
 
 [[package]]
 name = "zentinel-pingora-core"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "ahash",
  "async-trait",
@@ -7222,7 +7222,7 @@ dependencies = [
  "serde",
  "serde_yaml",
  "sfv",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "strum",
  "strum_macros",
  "tikv-jemallocator",

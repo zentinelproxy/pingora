@@ -89,6 +89,30 @@ pub struct HttpServerOptions {
     ///
     /// Default: `None`
     pub h2_idle_timeout: Option<Duration>,
+
+    /// If set, bound the total time allowed to receive an HTTP/1.x request header.
+    ///
+    /// The per-read timeout (or keepalive timeout) still applies to each individual read;
+    /// this limit applies to the request header as a whole. For the first request on a
+    /// connection the window opens when the connection starts being processed; for later
+    /// requests on a reused connection it opens when the first byte of the request arrives,
+    /// so the idle wait between requests stays governed by the keepalive timeout. When the
+    /// limit is reached the connection is closed.
+    ///
+    /// On plaintext listeners with [`Self::h2c`] enabled, this also bounds the wait for the
+    /// bytes used to detect the HTTP/2 connection preface.
+    ///
+    /// Default: `None`
+    pub h1_header_read_timeout: Option<Duration>,
+
+    /// If set, close a downstream connection whose HTTP/2 handshake (connection preface and
+    /// initial SETTINGS exchange) does not complete within this duration.
+    ///
+    /// On plaintext listeners with [`Self::h2c`] enabled, this also bounds the wait for the
+    /// bytes used to detect the HTTP/2 connection preface.
+    ///
+    /// Default: `None`
+    pub h2_handshake_timeout: Option<Duration>,
 }
 
 /// Settings persisted across HTTP/1.x keepalive requests on the same downstream connection.
@@ -272,6 +296,8 @@ where
             .server_options()
             .as_ref()
             .map_or(false, |o| o.force_custom);
+        let h1_header_read_timeout = self.server_options().and_then(|o| o.h1_header_read_timeout);
+        let h2_handshake_timeout = self.server_options().and_then(|o| o.h2_handshake_timeout);
 
         // h2c is for cleartext connections; on TLS, ALPN handles protocol negotiation.
         // Otherwise, h2c stays true on TLS streams, forcing HTTP/1.1 clients into HTTP/2
@@ -281,9 +307,22 @@ where
         // try to read h2 preface
         else if h2c && !custom {
             let mut buf = [0u8; H2_PREFACE.len()];
-            let peeked = stream
-                .try_peek(&mut buf)
-                .await
+            let peek_timeout = match (h1_header_read_timeout, h2_handshake_timeout) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let peek = stream.try_peek(&mut buf);
+            let peek_result = match peek_timeout {
+                Some(t) => match pingora_timeout::timeout(t, peek).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        debug!("Timed out after {t:?} while peeking h2c preface");
+                        return None;
+                    }
+                },
+                None => peek.await,
+            };
+            let peeked = peek_result
                 .map_err(|e| {
                     // this error is normal when h1 reuse and close the connection
                     debug!("Read error while peeking h2c preface {e}");
@@ -307,7 +346,18 @@ where
             });
 
             let h2_options = self.h2_options();
-            let h2_conn = match server::handshake(stream, h2_options).await {
+            let handshake = server::handshake(stream, h2_options);
+            let handshake_result = match h2_handshake_timeout {
+                Some(t) => match pingora_timeout::timeout(t, handshake).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        debug!("H2 handshake not completed within {t:?}");
+                        return None;
+                    }
+                },
+                None => handshake.await,
+            };
+            let h2_conn = match handshake_result {
                 Err(e) => {
                     error!("H2 handshake error {e}");
                     return None;
@@ -356,6 +406,7 @@ where
                 self.server_options()
                     .and_then(|opts| opts.keepalive_request_limit),
             );
+            session.set_header_read_timeout(h1_header_read_timeout, false);
 
             let mut result = self.process_new_http(session, shutdown).await;
             while let Some((stream, persistent_settings)) = result.map(|r| r.consume()) {
@@ -363,6 +414,9 @@ where
                 if let Some(persistent_settings) = persistent_settings {
                     persistent_settings.apply_to_session(&mut session);
                 }
+                // The idle wait before the next request is bounded by the keepalive timeout;
+                // the header read limit starts with the first byte of that request.
+                session.set_header_read_timeout(h1_header_read_timeout, true);
 
                 result = self.process_new_http(session, shutdown).await;
             }
