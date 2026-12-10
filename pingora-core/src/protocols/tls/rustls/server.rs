@@ -203,4 +203,106 @@ mod tests {
         let cipher = digest.extension.get::<CipherName>().unwrap();
         assert!(!cipher.0.is_empty());
     }
+
+    /// A client certificate verifier that accepts any certificate, so the test
+    /// needs no CA. What matters here is that the callback sees the chain.
+    #[derive(Debug)]
+    struct AcceptAnyClientCert;
+
+    impl rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: pingora_rustls::UnixTime,
+        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+            Ok(rustls::server::danger::ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &rustls::DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    /// An endpoint built from a caller's `ServerConfig` gets callbacks through
+    /// `set_callbacks`, and with client authentication in that config the
+    /// callback sees the chain the client presented.
+    #[tokio::test]
+    async fn test_handshake_complete_callback_with_server_config() {
+        struct PeerChain(Vec<Vec<u8>>);
+        struct Callback;
+
+        #[async_trait]
+        impl TlsAccept for Callback {
+            async fn handshake_complete_callback(
+                &self,
+                tls: &TlsRef,
+            ) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+                let chain = tls.peer_cert_chain_der()?;
+                Some(Arc::new(PeerChain(
+                    chain.iter().map(|c| c.as_ref().to_vec()).collect(),
+                )))
+            }
+        }
+
+        let cert = format!("{}/tests/keys/server.crt", env!("CARGO_MANIFEST_DIR"));
+        let key = format!("{}/tests/keys/key.pem", env!("CARGO_MANIFEST_DIR"));
+        let (certs, key) = pingora_rustls::load_certs_and_key_files(&cert, &key)
+            .unwrap()
+            .unwrap();
+
+        pingora_rustls::install_default_crypto_provider();
+        let server_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(Arc::new(AcceptAnyClientCert))
+            .with_single_cert(certs.clone(), key.clone_key())
+            .unwrap();
+        let mut settings = TlsSettings::with_server_config(server_config).unwrap();
+        settings.set_callbacks(Box::new(Callback));
+        let acceptor = settings.build();
+
+        let (client, server) = tokio::io::duplex(8192);
+        let client_certs = certs.clone();
+        tokio::spawn(async move {
+            let config = ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerify))
+                .with_client_auth_cert(client_certs, key)
+                .unwrap();
+            let connector = pingora_rustls::TlsConnector::from(Arc::new(config));
+            let server_name = ServerName::try_from("openrusty.org").unwrap();
+            let mut stream = connector.connect(server_name, client).await.unwrap();
+            let mut buf = [0u8; 1];
+            let _ = stream.read(&mut buf).await;
+        });
+
+        let stream = acceptor.tls_handshake(server).await.unwrap();
+        let digest = stream.ssl_digest().unwrap();
+        let chain = digest.extension.get::<PeerChain>().unwrap();
+        let expected: Vec<Vec<u8>> = certs.iter().map(|c| c.as_ref().to_vec()).collect();
+        assert_eq!(chain.0, expected);
+    }
 }

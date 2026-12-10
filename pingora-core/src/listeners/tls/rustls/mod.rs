@@ -234,6 +234,23 @@ impl TlsSettings {
         })
     }
 
+    /// Set the post-handshake callbacks of this endpoint, replacing any set
+    /// before.
+    ///
+    /// This is how an endpoint built with
+    /// [`with_server_config`](Self::with_server_config) gets callbacks; on the
+    /// other constructors it does what [`with_callbacks`](Self::with_callbacks)
+    /// does. The callback runs after every successful handshake, with or without
+    /// a handshake offload threadpool, and what it returns is stored in the
+    /// session's `SslDigest::extension`. With client authentication in the
+    /// `ServerConfig`, [`TlsRef::peer_cert_chain_der`] gives the callback the
+    /// certificate chain the client presented and the verifier accepted.
+    ///
+    /// [`TlsRef::peer_cert_chain_der`]: crate::protocols::tls::TlsRef::peer_cert_chain_der
+    pub fn set_callbacks(&mut self, callbacks: TlsAcceptCallbacks) {
+        self.callbacks = Some(callbacks);
+    }
+
     /// Create a new [`TlsSettings`] with post-handshake callbacks.
     ///
     /// Before calling `build()`, supply either a cert/key pair via
@@ -274,7 +291,8 @@ impl TlsSettings {
     /// still apply on top: [`enable_h2`](Self::enable_h2) and
     /// [`set_alpn`](Self::set_alpn) overwrite `alpn_protocols` on the supplied
     /// config, and [`set_offload_threadpool`](Self::set_offload_threadpool)
-    /// works as usual. `set_cert_resolver` and `set_client_cert_verifier` are
+    /// works as usual, and so does [`set_callbacks`](Self::set_callbacks).
+    /// `set_cert_resolver` and `set_client_cert_verifier` are
     /// ignored on this path, since the config is already complete —
     /// [`build`](Self::build) logs a warning for each one it has to discard.
     ///
