@@ -38,4 +38,9 @@ ignore = [
     # backport (patched >= 0.7.6). It is used only for SigV4a key derivation
     # and signing, which standard regional S3 uploads do not use.
     "RUSTSEC-2026-0387", # crypto-bigint: multiple timing variability issues in constant-time operations
+    # aws-smithy-json 0.61.7 is pulled in only by aws-config and the AWS SDK
+    # crates, through the optional dial9-worker-s3 feature, which is off by
+    # default and which Zentinel never enables. aws-config 1.8.11 requires
+    # ^0.61.7, and there is no 0.61.x backport (patched >= 0.62.7).
+    "RUSTSEC-2026-0661", # aws-smithy-json: uncontrolled recursion when skipping unknown keys
 ]

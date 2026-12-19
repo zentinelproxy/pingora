@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "**/Cargo.toml"
+      - "Cargo.lock"
       - ".cargo/audit.toml"
       - ".github/workflows/audit.yml"
   schedule:
@@ -17,20 +18,22 @@ permissions:
 
 jobs:
   security-audit:
-    permissions:
-      checks: write # for rustsec/audit-check to create check
-      contents: read # for actions/checkout to fetch code
-      issues: write # for rustsec/audit-check to create issues
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate Cargo.lock
-        # https://github.com/rustsec/audit-check/issues/27
-        run: cargo generate-lockfile --ignore-rust-version
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
 
-      - name: Audit Check
-        # https://github.com/rustsec/audit-check/issues/2
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # Run directly rather than through rustsec/audit-check: that action
+      # reports findings by opening issues, which are disabled here, so it
+      # failed with that error instead of naming the advisory.
+      - name: Audit the committed Cargo.lock
+        run: cargo audit
+
+      # What a build that resolves its own dependencies gets today.
+      - name: Audit a freshly resolved Cargo.lock
+        if: ${{ !cancelled() }}
+        run: |
+          cargo generate-lockfile --ignore-rust-version
+          cargo audit
